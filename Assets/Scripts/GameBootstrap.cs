@@ -20,18 +20,57 @@ public class GameRunner : MonoBehaviour
     private readonly Dictionary<GameObject, float> enemyHealth = new Dictionary<GameObject, float>();
     private readonly List<ParticleBurst> particles = new List<ParticleBurst>();
     private readonly List<GameObject> pickups = new List<GameObject>();
+    private readonly List<SpellProjectile> projectiles = new List<SpellProjectile>();
+    private readonly Dictionary<GameObject, float> enemyMaxHealth = new Dictionary<GameObject, float>();
     private float playerHealth = 100f;
+    private float mana = 100f;
+    private float stamina = 100f;
+    private int playerLevel = 1;
+    private int experience = 0;
+    private int experienceToNextLevel = 100;
     private float nextAttackTime;
+    private float nextSpellTime;
     private float nextEnemyAttackTime;
+    private float nextBossDashTime;
+    private float dodgeTime;
+    private int swordCombo;
     private float screenShake;
     private bool areaCleared;
+    private GameObject bossEnemy;
+    private float bossHealth = 180f;
+    private AudioSource audioSource;
+    private AudioClip swordClip;
+    private AudioClip hitClip;
+    private AudioClip spellClip;
+    private AudioClip pickupClip;
 
     private void Awake()
     {
+        audioSource = gameObject.AddComponent<AudioSource>();
+        swordClip = CreateTone(240f, 0.08f);
+        hitClip = CreateTone(90f, 0.12f);
+        spellClip = CreateTone(480f, 0.16f);
+        pickupClip = CreateTone(720f, 0.10f);
         CreateCamera();
         squareSprite = CreateSquareSprite();
         CreateForestArena();
         CreateActors();
+    }
+
+    private AudioClip CreateTone(float frequency, float duration)
+    {
+        int sampleRate = 44100;
+        int sampleCount = Mathf.RoundToInt(sampleRate * duration);
+        float[] samples = new float[sampleCount];
+        for (int i = 0; i < sampleCount; i++)
+        {
+            float t = i / (float)sampleRate;
+            float envelope = 1f - t / duration;
+            samples[i] = Mathf.Sin(2f * Mathf.PI * frequency * t) * envelope * 0.12f;
+        }
+        AudioClip clip = AudioClip.Create("Generated combat tone", sampleCount, 1, sampleRate, false);
+        clip.SetData(samples, 0);
+        return clip;
     }
 
     private void CreateCamera()
@@ -60,7 +99,7 @@ public class GameRunner : MonoBehaviour
 
     private void CreateForestArena()
     {
-        CreateGround(new Vector3(0f, 0f, 2f), new Vector3(18f, 11f, 1f), new Color(0.12f, 0.24f, 0.12f));
+        CreateGround(new Vector3(0f, 0f, 2f), new Vector3(18f, 11f, 1f), new Color(0.58f, 0.50f, 0.37f));
 
         for (int i = -8; i <= 8; i += 2)
         {
@@ -76,6 +115,8 @@ public class GameRunner : MonoBehaviour
 
         CreateRuinArch(new Vector3(-6.5f, 2.8f, 1f));
         CreateRuinArch(new Vector3(6.5f, -2.8f, 1f));
+        CreateGround(new Vector3(0f, 2.7f, 1.5f), new Vector3(10f, 0.12f, 1f), new Color(0.82f, 0.76f, 0.60f));
+        CreateGround(new Vector3(0f, -3.0f, 1.5f), new Vector3(10f, 0.12f, 1f), new Color(0.82f, 0.76f, 0.60f));
         CreatePickup(new Vector3(-5f, -2f, 0f));
         CreatePickup(new Vector3(4f, 3f, 0f));
     }
@@ -143,6 +184,17 @@ public class GameRunner : MonoBehaviour
         SpawnEnemy(new Vector3(5f, -2f), 46f);
         SpawnEnemy(new Vector3(1f, 3f), 46f);
         SpawnEnemy(new Vector3(6f, 2.5f), 34f);
+
+        bossEnemy = CreateVisual("Ruins boss", new Vector3(0f, 4.1f, 0f),
+            new Vector3(1.65f, 1.65f, 1f), new Color(0.22f, 0.26f, 0.28f));
+        bossEnemy.AddComponent<BoxCollider2D>();
+        Rigidbody2D bossBody = bossEnemy.AddComponent<Rigidbody2D>();
+        bossBody.gravityScale = 0f;
+        bossBody.freezeRotation = true;
+        bossEnemy.AddComponent<CircleCollider2D>();
+        enemyHealth[bossEnemy] = bossHealth;
+        enemyMaxHealth[bossEnemy] = bossHealth;
+        enemies.Add(bossEnemy);
     }
 
     private GameObject CreateVisual(string name, Vector3 position, Vector3 scale, Color color)
@@ -168,6 +220,7 @@ public class GameRunner : MonoBehaviour
         body.collisionDetectionMode = CollisionDetectionMode2D.Continuous;
         enemies.Add(enemy);
         enemyHealth[enemy] = health;
+        enemyMaxHealth[enemy] = health;
 
         CreateVisual("Enemy glow", position + new Vector3(0f, 0f, 0.1f),
             new Vector3(0.16f, 0.16f, 1f), new Color(0.3f, 1f, 0.22f));
@@ -186,15 +239,37 @@ public class GameRunner : MonoBehaviour
         if (player == null) return;
 
         Vector2 movement = new Vector2(Input.GetAxisRaw("Horizontal"), Input.GetAxisRaw("Vertical")).normalized;
-        player.transform.position += (Vector3)(movement * 4.8f * Time.deltaTime);
+        float moveSpeed = 4.8f;
+        if (Input.GetKey(KeyCode.LeftShift) && stamina >= 24f && movement.sqrMagnitude > 0f)
+        {
+            stamina -= 24f * Time.deltaTime;
+            moveSpeed = 10f;
+            dodgeTime = 0.16f;
+            SpawnParticleBurst(player.transform.position, new Color(0.72f, 0.88f, 1f), 2);
+        }
+        else
+        {
+            stamina = Mathf.Min(100f, stamina + 16f * Time.deltaTime);
+        }
+
+        player.transform.position += (Vector3)(movement * moveSpeed * Time.deltaTime);
         UpdateEnemies();
         UpdatePickups();
         UpdateParticles();
+        UpdateProjectiles();
+        mana = Mathf.Min(100f, mana + 8f * Time.deltaTime);
 
-        if ((Input.GetKeyDown(KeyCode.Space) || Input.GetMouseButtonDown(0)) && Time.time >= nextAttackTime)
+        if (Input.GetKeyDown(KeyCode.Space) && Time.time >= nextAttackTime)
         {
             nextAttackTime = Time.time + 0.28f;
             Attack();
+        }
+
+        if (Input.GetMouseButtonDown(0) && Time.time >= nextSpellTime && mana >= 18f)
+        {
+            nextSpellTime = Time.time + 0.32f;
+            mana -= 18f;
+            CastSpell();
         }
 
         Vector3 targetPosition = player.transform.position;
@@ -215,6 +290,18 @@ public class GameRunner : MonoBehaviour
 
     private void UpdateEnemies()
     {
+        if (bossEnemy != null)
+        {
+            Vector3 bossOffset = player.transform.position - bossEnemy.transform.position;
+            if (bossOffset.magnitude <= 8f && Time.time >= nextBossDashTime)
+            {
+                nextBossDashTime = Time.time + 2.6f;
+                bossEnemy.transform.position += bossOffset.normalized * 1.8f;
+                screenShake = 0.12f;
+                SpawnParticleBurst(bossEnemy.transform.position, new Color(0.35f, 0.8f, 1f), 12);
+            }
+        }
+
         for (int i = enemies.Count - 1; i >= 0; i--)
         {
             GameObject enemy = enemies[i];
@@ -254,6 +341,8 @@ public class GameRunner : MonoBehaviour
             if (Vector2.Distance(player.transform.position, pickup.transform.position) < 0.75f)
             {
                 playerHealth = Mathf.Min(100f, playerHealth + 25f);
+                if (audioSource != null && pickupClip != null)
+                    audioSource.PlayOneShot(pickupClip);
                 SpawnParticleBurst(pickup.transform.position, new Color(0.5f, 1f, 0.28f), 14);
                 Destroy(pickup);
                 pickups.RemoveAt(i);
@@ -261,9 +350,69 @@ public class GameRunner : MonoBehaviour
         }
     }
 
+    private void CastSpell()
+    {
+        Vector3 mouseWorld = gameCamera.ScreenToWorldPoint(Input.mousePosition);
+        mouseWorld.z = 0f;
+        Vector3 direction = (mouseWorld - player.transform.position).normalized;
+
+        GameObject spell = CreateVisual("Green spell", player.transform.position + direction * 0.7f,
+            new Vector3(0.28f, 0.28f, 1f), new Color(0.52f, 1f, 0.24f));
+        SpellProjectile projectile = spell.AddComponent<SpellProjectile>();
+        projectile.Initialize(direction * 8f, this);
+        projectiles.Add(projectile);
+        if (audioSource != null && spellClip != null)
+            audioSource.PlayOneShot(spellClip);
+        SpawnParticleBurst(player.transform.position, new Color(0.42f, 1f, 0.18f), 6);
+    }
+
+    private void UpdateProjectiles()
+    {
+        for (int i = projectiles.Count - 1; i >= 0; i--)
+        {
+            SpellProjectile projectile = projectiles[i];
+            if (projectile == null)
+                projectiles.RemoveAt(i);
+        }
+    }
+
+    public void HitEnemy(GameObject enemy)
+    {
+        if (enemy == null || !enemyHealth.ContainsKey(enemy)) return;
+
+        enemyHealth[enemy] -= 16f;
+        SpawnParticleBurst(enemy.transform.position, new Color(0.62f, 1f, 0.32f), 9);
+
+        if (enemyHealth[enemy] <= 0f)
+        {
+            SpawnParticleBurst(enemy.transform.position, new Color(0.3f, 1f, 0.55f), 18);
+            Destroy(enemy);
+            enemies.Remove(enemy);
+            GainExperience(enemy == bossEnemy ? 100 : 25);
+        }
+    }
+
+    private void GainExperience(int amount)
+    {
+        experience += amount;
+        if (experience >= experienceToNextLevel)
+        {
+            experience -= experienceToNextLevel;
+            experienceToNextLevel = Mathf.RoundToInt(experienceToNextLevel * 1.25f);
+            playerLevel++;
+            playerHealth = Mathf.Min(100f, playerHealth + 30f);
+            mana = 100f;
+            screenShake = 0.2f;
+            SpawnParticleBurst(player.transform.position, new Color(1f, 0.95f, 0.35f), 24);
+        }
+    }
+
     private void Attack()
     {
         screenShake = 0.08f;
+        swordCombo = (swordCombo + 1) % 3;
+        if (audioSource != null && swordClip != null)
+            audioSource.PlayOneShot(swordClip);
         SpawnAttackArc();
 
         for (int i = enemies.Count - 1; i >= 0; i--)
@@ -274,10 +423,13 @@ public class GameRunner : MonoBehaviour
             float distance = Vector2.Distance(player.transform.position, enemy.transform.position);
             if (distance > 1.55f) continue;
 
-            enemyHealth[enemy] -= 22f;
+            float damage = swordCombo == 2 ? 34f : 22f;
+            enemyHealth[enemy] -= damage;
             Vector3 push = (enemy.transform.position - player.transform.position).normalized * 0.42f;
             enemy.transform.position += push;
             screenShake = 0.14f;
+            if (audioSource != null && hitClip != null)
+                audioSource.PlayOneShot(hitClip);
             SpawnParticleBurst(enemy.transform.position, new Color(0.62f, 1f, 0.32f), 10);
 
             if (enemyHealth[enemy] <= 0f)
@@ -285,6 +437,7 @@ public class GameRunner : MonoBehaviour
                 SpawnParticleBurst(enemy.transform.position, new Color(0.3f, 1f, 0.55f), 18);
                 Destroy(enemy);
                 enemies.RemoveAt(i);
+                GainExperience(enemy == bossEnemy ? 100 : 25);
             }
         }
     }
@@ -330,24 +483,46 @@ public class GameRunner : MonoBehaviour
 
     private void OnGUI()
     {
-        GUI.Box(new Rect(18f, 18f, 280f, 92f), "FOREST TRIAL");
+        GUI.Box(new Rect(18f, 18f, 280f, 138f), "RUINS TRIAL");
 
         GUI.Label(new Rect(32f, 48f, 220f, 20f), "Health");
         GUI.Box(new Rect(32f, 68f, 220f, 18f), "");
         GUI.DrawTexture(new Rect(34f, 70f, 216f * Mathf.Max(0f, playerHealth) / 100f, 14f),
             Texture2D.whiteTexture);
 
-        GUI.Label(new Rect(32f, 86f, 220f, 20f),
+        GUI.Label(new Rect(32f, 86f, 220f, 20f), "Mana");
+        GUI.Box(new Rect(32f, 104f, 220f, 14f), "");
+        GUI.DrawTexture(new Rect(34f, 106f, 216f * mana / 100f, 10f),
+            Texture2D.whiteTexture);
+
+        GUI.Label(new Rect(32f, 120f, 220f, 20f),
+            "Level " + playerLevel + "  XP " + experience + "/" + experienceToNextLevel);
+        GUI.Label(new Rect(32f, 138f, 220f, 20f),
             "Enemies: " + enemies.Count);
 
+        GUI.Label(new Rect(32f, 156f, 220f, 20f), "Stamina");
+        GUI.Box(new Rect(32f, 174f, 220f, 14f), "");
+        GUI.DrawTexture(new Rect(34f, 176f, 216f * stamina / 100f, 10f),
+            Texture2D.whiteTexture);
+
+        if (bossEnemy != null && enemyHealth.ContainsKey(bossEnemy))
+        {
+            float bossRatio = Mathf.Clamp01(enemyHealth[bossEnemy] / bossHealth);
+            GUI.Box(new Rect(Screen.width / 2f - 190f, 20f, 380f, 28f), "RUINS GUARDIAN");
+            GUI.Box(new Rect(Screen.width / 2f - 188f, 47f, 376f, 12f), "");
+            GUI.DrawTexture(new Rect(Screen.width / 2f - 186f, 49f, 372f * bossRatio, 8f),
+                Texture2D.whiteTexture);
+        }
+
         GUI.Label(new Rect(Screen.width / 2f - 180f, Screen.height - 38f, 360f, 20f),
-            "WASD / Arrows  -  Move    Space / Click  -  Attack");
+            "WASD / Arrows  -  Move    Shift  -  Dodge    Space  -  Sword    Mouse  -  Magic");
 
         foreach (GameObject enemy in enemies)
         {
             if (enemy == null || enemyHealth.ContainsKey(enemy) == false) continue;
             Vector3 screenPoint = gameCamera.WorldToScreenPoint(enemy.transform.position);
-            float healthRatio = Mathf.Clamp01(enemyHealth[enemy] / 46f);
+            float maxHealth = enemyMaxHealth.ContainsKey(enemy) ? enemyMaxHealth[enemy] : 46f;
+            float healthRatio = Mathf.Clamp01(enemyHealth[enemy] / maxHealth);
             GUI.Box(new Rect(screenPoint.x - 26f, Screen.height - screenPoint.y - 42f, 52f, 7f), "");
             GUI.DrawTexture(new Rect(screenPoint.x - 25f, Screen.height - screenPoint.y - 41f,
                 50f * healthRatio, 5f), Texture2D.whiteTexture);
@@ -365,6 +540,38 @@ public class GameRunner : MonoBehaviour
             GUI.Box(new Rect(Screen.width / 2f - 160f, 55f, 320f, 70f),
                 "FOREST CLEARED");
         }
+    }
+}
+
+public class SpellProjectile : MonoBehaviour
+{
+    private Vector2 velocity;
+    private GameRunner runner;
+    private float lifetime = 2.5f;
+    private float age;
+
+    public void Initialize(Vector2 initialVelocity, GameRunner owner)
+    {
+        velocity = initialVelocity;
+        runner = owner;
+    }
+
+    private void Update()
+    {
+        transform.position += (Vector3)(velocity * Time.deltaTime);
+        age += Time.deltaTime;
+
+        Collider2D[] hits = Physics2D.OverlapCircleAll(transform.position, 0.22f);
+        foreach (Collider2D hit in hits)
+        {
+            if (hit == null || hit.gameObject.name != "Forest enemy") continue;
+            runner.HitEnemy(hit.gameObject);
+            Destroy(gameObject);
+            return;
+        }
+
+        if (age >= lifetime)
+            Destroy(gameObject);
     }
 }
 
